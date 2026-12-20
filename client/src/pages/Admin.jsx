@@ -7,7 +7,7 @@ import {
   getRecurringBlocks, createRecurringBlock, updateRecurringBlock, deleteRecurringBlock, completeRecurring,
   getRecurringExceptions, createRecurringException, deleteRecurringException,
   getBusinessHours, updateBusinessHours, getDayBlocks, createDayBlock, deleteDayBlock,
-  getBookingSettings, updateBookingSettings,
+  getBookingSettings, updateBookingSettings, getPixSettings, updatePixSettings,
 } from '../services/api';
 import { mediaUrl } from '../services/api';
 import { maskPhone, formatPhone, isValidBRPhone } from '../utils/phone';
@@ -584,6 +584,9 @@ function DayView({ date, appointments, recurring = [], exceptions = [], loading,
             {cancelled.map((a) => (
               <div key={a.id} className="flex items-center justify-between px-4 py-2.5 bg-[#0d0d0d] border border-[#161616] rounded-xl">
                 <span className="text-[#555] text-sm line-through truncate">{a.time} · {a.clientName} · {apptServiceNames(a)}</span>
+                {a.paymentStatus === 'informed' && (
+                  <span className="ml-2 shrink-0"><PaymentBadge a={a} /></span>
+                )}
                 <button onClick={() => onDelete(a.id)} className="text-[#333] hover:text-red-400 text-xs ml-3 shrink-0 transition-colors">Excluir</button>
               </div>
             ))}
@@ -753,6 +756,135 @@ function FreeGap({ mins, from, to }) {
   );
 }
 
+const PIX_KEY_TYPES = [
+  { value: 'phone',  label: 'Telefone' },
+  { value: 'cpf',    label: 'CPF' },
+  { value: 'cnpj',   label: 'CNPJ' },
+  { value: 'email',  label: 'E-mail' },
+  { value: 'random', label: 'Chave aleatória' },
+];
+
+// Configuração do Pix. Desligado (ou sem chave), o agendamento online segue como sempre.
+// Jeito fácil: colar o "Pix copia e cola" do QR fixo do banco — o servidor tira dele a chave,
+// o nome e a cidade. Também dá para escolher o tipo e digitar a chave.
+function PixSettings() {
+  const [cfg, setCfg] = useState(null);
+  const [form, setForm] = useState({ keyType: 'phone', key: '', receiverName: '', city: '', policy: '', enabled: false });
+  const [pixCode, setPixCode] = useState('');
+  const [manual, setManual] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState({ type: '', text: '' });
+
+  const apply = (d) => {
+    setCfg(d);
+    setForm({ keyType: d.keyType || 'phone', key: d.key || '', receiverName: d.receiverName || '', city: d.city || '', policy: d.policy || '', enabled: !!d.enabled });
+  };
+  useEffect(() => { getPixSettings().then((r) => apply(r.data)).catch(() => setMsg({ type: 'err', text: 'Erro ao carregar o Pix' })); }, []);
+
+  const save = async (overrides = {}) => {
+    setSaving(true); setMsg({ type: '', text: '' });
+    try {
+      const body = { ...form, ...overrides };
+      if (pixCode.trim()) { body.pixCode = pixCode.trim(); delete body.key; delete body.keyType; }
+      const r = await updatePixSettings(body);
+      apply(r.data); setPixCode('');
+      setMsg({ type: 'ok', text: r.data.active ? 'Salvo. Pix obrigatório LIGADO no agendamento.' : 'Salvo. Pix desligado: agendamento segue sem pagamento.' });
+    } catch (err) {
+      setMsg({ type: 'err', text: err.response?.data?.error || 'Erro ao salvar' });
+    } finally { setSaving(false); }
+  };
+
+  if (!cfg) return <section className="card p-5"><p className="text-[#444] text-sm">Carregando Pix…</p></section>;
+
+  const hasKey = !!cfg.key;
+  return (
+    <section className="card p-5">
+      <h3 className="text-white font-semibold mb-1">Pix no agendamento</h3>
+      <p className="text-[#444] text-xs mb-5">Ligado, o cliente só termina o agendamento online pagando o valor total no Pix (QR Code ou copia e cola) e enviando o comprovante no seu WhatsApp. O horário fica guardado como "Aguardando pagamento" até você conferir. Clientes fixos não pagam pelo site.</p>
+
+      <div className={`flex items-center gap-2 mb-5 px-3 py-2.5 rounded-xl border text-sm ${cfg.active ? 'bg-green-900/20 border-green-800/40 text-green-400' : 'bg-[#111] border-[#1E1E1E] text-[#666]'}`}>
+        <span className={`w-2 h-2 rounded-full ${cfg.active ? 'bg-green-400' : 'bg-[#444]'}`} />
+        {cfg.active ? `Ligado — recebendo em ${PIX_KEY_TYPES.find((t) => t.value === cfg.keyType)?.label || 'chave'} ${cfg.key}` : hasKey ? 'Desligado — chave cadastrada' : 'Desligado — cadastre sua chave Pix'}
+      </div>
+
+      <div className="space-y-4">
+        <div>
+          <label className="text-[#333] text-xs block mb-1">Cole aqui o Pix copia e cola do seu QR fixo (app do banco → Receber → Pix)</label>
+          <textarea value={pixCode} onChange={(e) => setPixCode(e.target.value)} rows={2}
+            placeholder="00020126...6304XXXX" className="input-field resize-none font-mono text-xs" />
+          <button type="button" onClick={() => setManual((v) => !v)} className="text-[#555] hover:text-white text-xs mt-1.5 transition-colors">
+            {manual ? 'Esconder' : 'Prefiro digitar a chave'}
+          </button>
+        </div>
+
+        {manual && (
+          <div className="grid grid-cols-1 sm:grid-cols-[160px_1fr] gap-3">
+            <div>
+              <label className="text-[#333] text-xs block mb-1">Tipo da chave</label>
+              <select value={form.keyType} onChange={(e) => setForm((f) => ({ ...f, keyType: e.target.value }))} className="input-field">
+                {PIX_KEY_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-[#333] text-xs block mb-1">Chave Pix</label>
+              <input value={form.key} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} className="input-field" />
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="text-[#333] text-xs block mb-1">Nome de quem recebe</label>
+            <input value={form.receiverName} onChange={(e) => setForm((f) => ({ ...f, receiverName: e.target.value }))} placeholder="Ryann França" className="input-field" />
+          </div>
+          <div>
+            <label className="text-[#333] text-xs block mb-1">Cidade</label>
+            <input value={form.city} onChange={(e) => setForm((f) => ({ ...f, city: e.target.value }))} placeholder="Rio de Janeiro" className="input-field" />
+          </div>
+        </div>
+
+        <div>
+          <label className="text-[#333] text-xs block mb-1">Política de cancelamento (aparece antes do cliente pagar)</label>
+          <textarea value={form.policy} onChange={(e) => setForm((f) => ({ ...f, policy: e.target.value }))} rows={3} maxLength={500} className="input-field resize-none" />
+        </div>
+
+        {msg.text && (
+          <p className={`text-xs ${msg.type === 'err' ? 'text-red-400' : 'text-green-400'}`}>{msg.text}</p>
+        )}
+
+        <div className="flex flex-wrap gap-3">
+          <button onClick={() => save()} disabled={saving} className="px-5 py-2.5 bg-[#111] border border-[#1E1E1E] text-[#aaa] text-sm rounded-xl hover:text-white transition-all disabled:opacity-50">
+            {saving ? 'Salvando...' : 'Salvar dados'}
+          </button>
+          {cfg.enabled ? (
+            <button onClick={() => save({ enabled: false })} disabled={saving} className="px-5 py-2.5 bg-red-900/20 border border-red-900/40 text-red-400 text-sm rounded-xl disabled:opacity-50">
+              Desligar Pix
+            </button>
+          ) : (
+            <button onClick={() => save({ enabled: true })} disabled={saving} className="btn-primary px-5 py-2.5 text-sm disabled:opacity-50">
+              Ligar Pix obrigatório
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// Selo do Pix: só informa. Conferir o pagamento é pelo comprovante no WhatsApp / extrato.
+function PaymentBadge({ a }) {
+  if (a.paymentStatus === 'pending' && a.status === 'confirmed') {
+    return <span className="text-[11px] px-2 py-0.5 rounded-full border border-yellow-800/50 bg-yellow-900/20 text-yellow-400">Aguardando pagamento</span>;
+  }
+  if (a.paymentStatus === 'informed' && a.status === 'cancelled') {
+    return <span className="text-[11px] px-2 py-0.5 rounded-full border border-red-800/50 bg-red-900/20 text-red-400">Reembolso pendente</span>;
+  }
+  if (a.paymentStatus === 'informed') {
+    return <span className="text-[11px] px-2 py-0.5 rounded-full border border-green-800/50 bg-green-900/20 text-green-400">Pix informado</span>;
+  }
+  return null;
+}
+
 function ApptRow({ a, onEdit, onStatusChange, onDelete }) {
   const end = addMin(a.time, a.totalDuration || 0);
   const st = STATUS_CONFIG[a.status];
@@ -776,6 +908,7 @@ function ApptRow({ a, onEdit, onStatusChange, onDelete }) {
               {a.recurringBlockId && (
                 <span className="text-[11px] px-2 py-0.5 rounded-full border border-purple-800/50 bg-purple-900/20 text-purple-300">Fixo</span>
               )}
+              <PaymentBadge a={a} />
               <span className={`text-[11px] px-2 py-0.5 rounded-full border ${st?.bg} ${st?.color}`}>{st?.label}</span>
             </div>
           </div>
@@ -1168,6 +1301,9 @@ function TabConfig() {
           </section>
         );
       })()}
+
+      {/* Pix obrigatório no agendamento online */}
+      <PixSettings />
 
       {/* Contato */}
       <section className="card p-5">

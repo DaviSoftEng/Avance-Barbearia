@@ -83,7 +83,36 @@ async function getAgendaState(today = brToday()) {
   return { open, flag, openUntil: until, ceiling, saturday, today };
 }
 
+// Texto padrão da política de cancelamento mostrado antes de pagar (o Ryann pode trocar no painel).
+const DEFAULT_PIX_POLICY =
+  'Precisa cancelar ou remarcar? Fale com o Ryann pelo WhatsApp com antecedência. ' +
+  'Em cancelamento combinado com ele, a devolução do valor é feita pelo próprio Ryann, por Pix.';
+
+// Configuração do Pix (chave/valor). "active" só é verdadeiro com a função ligada E chave,
+// nome e cidade preenchidos: sem isso o agendamento segue exatamente como antes.
+async function getPixConfig() {
+  const keys = ['pixEnabled', 'pixKey', 'pixKeyType', 'pixReceiverName', 'pixCity', 'pixPolicy'];
+  let map = {};
+  try {
+    const rows = await prisma.setting.findMany({ where: { key: { in: keys } } });
+    map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  } catch {
+    map = {};
+  }
+  const cfg = {
+    enabled: map.pixEnabled === 'true',
+    key: map.pixKey || '',
+    keyType: map.pixKeyType || '',
+    receiverName: map.pixReceiverName || '',
+    city: map.pixCity || '',
+    policy: map.pixPolicy || DEFAULT_PIX_POLICY,
+  };
+  cfg.active = cfg.enabled && !!cfg.key && !!cfg.receiverName && !!cfg.city;
+  return cfg;
+}
+
 module.exports = {
+  getPixConfig, DEFAULT_PIX_POLICY,
   getBookingWindowDays, getWhatsapp, addDaysStr, DEFAULT_BOOKING_WINDOW_DAYS,
   brToday, saturdayOnOrAfter, getAgendaOpenFlag, getAgendaOpenUntil, getAgendaState,
 };

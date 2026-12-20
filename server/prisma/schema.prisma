@@ -47,6 +47,14 @@ model Appointment {
   services         AppointmentService[]
   recurringBlockId Int?                 // preenchido quando o atendimento veio de um cliente fixo
   recurringBlock   RecurringBlock?      @relation(fields: [recurringBlockId], references: [id])
+  // Pix obrigatório no agendamento online (sem gateway). Não mexe no status: o horário
+  // pendente continua "confirmed" e por isso segue segurando o slot até o Ryann cancelar.
+  // paymentStatus: none (sem cobrança: Pix desligado, fixo ou manual) | pending (aguardando
+  // pagamento) | informed (cliente disse que pagou e foi mandar o comprovante)
+  paymentStatus     String              @default("none")
+  paymentAmount     Float?              // valor cobrado no Pix (retrato do preço na hora)
+  pixTxid           String?             // identificador no Pix, ex.: AVANCE123
+  paymentInformedAt DateTime?
   createdAt        DateTime             @default(now())
 }
 

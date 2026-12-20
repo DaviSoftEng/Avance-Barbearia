@@ -9,10 +9,14 @@ const {
   deleteDayBlock,
   getSettings,
   updateSettings,
+  getPixSettings,
+  updatePixSettings,
 } = require('../controllers/businessController');
 
 router.get('/settings', getSettings);
 router.put('/settings', auth, updateSettings);
+router.get('/pix', auth, getPixSettings);
+router.put('/pix', auth, updatePixSettings);
 router.get('/hours', getBusinessHours);
 router.put('/hours', auth, updateBusinessHours);
 router.get('/blocks', getDayBlocks);

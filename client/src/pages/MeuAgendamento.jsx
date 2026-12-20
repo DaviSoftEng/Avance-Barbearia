@@ -2,6 +2,14 @@ import { useState, useEffect } from 'react';
 import { lookupAppointment, getBookingSettings } from '../services/api';
 import { maskPhone, isValidBRPhone } from '../utils/phone';
 import { whatsappUrl } from '../utils/whatsapp';
+import PixPayment from '../components/PixPayment';
+
+// Rótulo do cartão: o pagamento pendente aparece no lugar do "Confirmado"
+function statusOf(a) {
+  if (a.status === 'confirmed' && a.paymentStatus === 'pending') return { label: 'Aguardando pagamento', color: 'text-yellow-400' };
+  if (a.status === 'confirmed' && a.paymentStatus === 'informed') return { label: 'Pagamento informado', color: 'text-green-400' };
+  return STATUS[a.status] || {};
+}
 
 const STATUS = {
   confirmed: { label: 'Confirmado', color: 'text-blue-400' },
@@ -102,8 +110,8 @@ export default function MeuAgendamento() {
                         <p className="text-white font-semibold capitalize">{fmtDate(a.date)}</p>
                         <p className="text-blue-400 text-2xl font-bold">{a.time}</p>
                       </div>
-                      <span className={`text-xs px-2 py-1 rounded-full bg-[#111] border border-[#1E1E1E] ${STATUS[a.status]?.color}`}>
-                        {STATUS[a.status]?.label}
+                      <span className={`text-xs px-2 py-1 rounded-full bg-[#111] border border-[#1E1E1E] ${statusOf(a).color}`}>
+                        {statusOf(a).label}
                       </span>
                     </div>
 
@@ -112,6 +120,18 @@ export default function MeuAgendamento() {
                       <Row label="Duração" value={`${a.totalDuration} min`} />
                       <Row label="Valor" value={fmtCurrency(a.price)} accent />
                     </div>
+
+                    {a.status === 'confirmed' && a.paymentStatus === 'pending' && a.pix && (
+                      <div className="border-t border-[#1A1A1A] pt-4">
+                        <PixPayment
+                          appointment={a}
+                          pix={a.pix}
+                          phone={phone}
+                          whatsapp={whatsapp}
+                          onInformed={(updated) => setAppointments((list) => list.map((x) => (x.id === a.id ? { ...x, ...updated, pix: undefined } : x)))}
+                        />
+                      </div>
+                    )}
 
                     {a.status === 'confirmed' && (
                       waCancelUrl(a) ? (

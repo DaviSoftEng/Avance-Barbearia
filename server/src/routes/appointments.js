@@ -9,6 +9,7 @@ const {
   updateAppointment,
   cancelAppointment,
   cancelAppointmentPublic,
+  informPaymentPublic,
   deleteAppointment,
   lookupByPhone,
   getStats,
@@ -26,6 +27,7 @@ router.put('/:id', auth, validateId, updateAppointment);
 router.patch('/:id/status', auth, validateId, updateStatus);
 router.patch('/:id/cancel', auth, validateId, cancelAppointment);
 router.patch('/:id/cancel-public', publicLimiter, validateId, cancelAppointmentPublic);
+router.patch('/:id/payment-informed', publicLimiter, validateId, informPaymentPublic);
 router.delete('/:id', auth, validateId, deleteAppointment);
 
 module.exports = router;

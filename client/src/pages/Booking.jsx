@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { maskPhone, isValidBRPhone } from '../utils/phone';
 import { whatsappUrl } from '../utils/whatsapp';
-import { getServices, getAvailableSlots, createAppointment, getBusinessHours, getDayBlocks, getBookingSettings } from '../services/api';
+import { getServices, getAvailableSlots, createAppointment, getBusinessHours, getDayBlocks, getBookingSettings, lookupAppointment } from '../services/api';
+import PixPayment, { receiptMsg } from '../components/PixPayment';
 
 const STEPS = ['Serviços', 'Data & Horário', 'Dados', 'Confirmar'];
 const MONTHS = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
@@ -33,6 +34,21 @@ function confirmationMsg(appt) {
   );
 }
 
+// Pagamento Pix em andamento guardado no aparelho. No celular o cliente sai para o app do
+// banco e, ao voltar, o navegador costuma recarregar a aba (descarta abas em segundo plano):
+// sem isto a tela de pagamento sumia e o cliente não tinha como tocar em "Já paguei".
+// Guarda só id + telefone; o resto (QR, valor, situação) vem de novo do servidor.
+const PENDING_PIX_KEY = 'avance:pixPendente';
+function savePendingPix(id, phone) {
+  try { localStorage.setItem(PENDING_PIX_KEY, JSON.stringify({ id, phone })); } catch { /* modo privado */ }
+}
+function readPendingPix() {
+  try { return JSON.parse(localStorage.getItem(PENDING_PIX_KEY) || 'null'); } catch { return null; }
+}
+function clearPendingPix() {
+  try { localStorage.removeItem(PENDING_PIX_KEY); } catch { /* ignora */ }
+}
+
 export default function Booking() {
   const [searchParams]                = useSearchParams();
   const [step, setStep]               = useState(0);
@@ -49,7 +65,9 @@ export default function Booking() {
   const [agendaMaxDate, setAgendaMaxDate] = useState('');
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [whatsapp, setWhatsapp]       = useState('');
-  const [calMonth, setCalMonth]       = useState(() => {
+  const [pixActive, setPixActive]     = useState(false);
+  const [pixPolicy, setPixPolicy]     = useState('');
+  const [calMonth, setCalMonth]     = useState(() => {
     const d = new Date(); return { year: d.getFullYear(), month: d.getMonth() };
   });
   const [form, setForm]               = useState({ name: '', phone: '' });
@@ -57,6 +75,8 @@ export default function Booking() {
   const [success, setSuccess]         = useState(false);
   const [bookedAppointment, setBookedAppointment] = useState(null);
   const [error, setError]             = useState('');
+  // Enquanto confere se há um Pix em andamento para retomar (evita piscar o passo 1)
+  const [restoring, setRestoring]     = useState(() => !!readPendingPix());
 
   const today     = toISO(new Date());
   const maxDate   = agendaMaxDate || (() => { const d = new Date(today + 'T12:00:00'); d.setDate(d.getDate() + windowDays); return toISO(d); })();
@@ -82,8 +102,36 @@ export default function Booking() {
       if (s.data?.whatsapp !== undefined) setWhatsapp(s.data.whatsapp || '');
       if (s.data?.agendaIsOpenNow !== undefined) setAgendaOpen(s.data.agendaIsOpenNow);
       if (s.data?.agendaMaxDate) setAgendaMaxDate(s.data.agendaMaxDate);
+      setPixActive(!!s.data?.pixActive);
+      setPixPolicy(s.data?.pixPolicy || '');
     }).catch(() => {}).finally(() => setSettingsLoaded(true));
   }, []);
+
+  // Retoma o pagamento Pix que ficou pela metade (cliente foi ao banco e a página recarregou)
+  useEffect(() => {
+    const saved = readPendingPix();
+    if (!saved?.id || !saved?.phone) { setRestoring(false); return; }
+    lookupAppointment(saved.phone)
+      .then((r) => {
+        const appt = (r.data || []).find((a) => a.id === saved.id);
+        const ok = appt && appt.status === 'confirmed' &&
+          ((appt.paymentStatus === 'pending' && appt.pix) || appt.paymentStatus === 'informed');
+        if (!ok) { clearPendingPix(); return; }
+        // Na tela de "informado" o resumo usa o código e o valor guardados no agendamento
+        const pix = appt.pix || { txid: appt.pixTxid, amount: appt.paymentAmount ?? appt.price };
+        setForm((f) => ({ ...f, name: appt.clientName, phone: saved.phone }));
+        setBookedAppointment({ ...appt, pix });
+        setSuccess(true);
+      })
+      .catch(() => { /* sem rede: segue o fluxo normal; o dado fica para a próxima tentativa */ })
+      .finally(() => setRestoring(false));
+  }, []);
+
+  // Troca de tela (pagamento / pagamento informado): volta ao topo, senão o título fica
+  // escondido atrás da barra fixa porque a página mantém a rolagem do passo anterior.
+  useEffect(() => {
+    if (success) window.scrollTo(0, 0);
+  }, [success, bookedAppointment?.paymentStatus]);
 
   const toggleService = (service) => {
     setSelectedServices((prev) =>
@@ -134,19 +182,91 @@ export default function Booking() {
       });
       setBookedAppointment(r.data);
       setSuccess(true);
-      // Já leva o cliente para enviar a confirmação no WhatsApp — muitos paravam na tela
-      // de sucesso sem enviar. A tela de sucesso fica como reserva, com o botão.
-      if (whatsapp) window.location.href = whatsappUrl(whatsapp, confirmationMsg(r.data));
+      if (r.data?.pix) savePendingPix(r.data.id, form.phone);
+      // Com Pix: fica na tela de pagamento (o WhatsApp abre no "Já paguei", com o comprovante).
+      // Sem Pix: já leva o cliente para enviar a confirmação no WhatsApp — muitos paravam na
+      // tela de sucesso sem enviar. A tela de sucesso fica como reserva, com o botão.
+      if (!r.data?.pix && whatsapp) window.location.href = whatsappUrl(whatsapp, confirmationMsg(r.data));
     } catch (err) {
       setError(err.response?.data?.error || 'Erro ao agendar. Tente novamente.');
     } finally { setLoading(false); }
   };
 
   const reset = () => {
+    clearPendingPix();
     setStep(0); setSelectedServices([]); setSelectedDate(''); setSelectedTime('');
     setSlots([]); setForm({ name: '', phone: '' }); setSuccess(false);
     setBookedAppointment(null); setError('');
   };
+
+  // ─── Conferindo se há um Pix em andamento ─────────────────────────────────
+  if (restoring) {
+    return (
+      <div className="min-h-[80vh] flex flex-col items-center justify-center gap-3 px-6">
+        <div className="w-6 h-6 border-2 border-[#222] border-t-blue-500 rounded-full animate-spin" />
+        <p className="text-[#555] text-sm">Carregando seu agendamento...</p>
+      </div>
+    );
+  }
+
+  // ─── Pagamento Pix (obrigatório quando o Ryann ligou) ──────────────────────
+  if (success && bookedAppointment?.pix && bookedAppointment.paymentStatus === 'pending') {
+    return (
+      <div className="min-h-[80vh] px-6 py-16">
+        <div className="max-w-md mx-auto">
+          <p className="section-label mb-3">Último passo</p>
+          <h2 className="text-3xl font-bold text-white mb-1">Pagamento</h2>
+          <p className="text-[#555] text-sm mb-6">
+            {new Date(bookedAppointment.date + 'T12:00:00').toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: 'long' })} às {bookedAppointment.time} · {bookedAppointment.services?.map((as) => as.service?.name).filter(Boolean).join(' + ')}
+          </p>
+          <PixPayment
+            appointment={bookedAppointment}
+            pix={bookedAppointment.pix}
+            phone={form.phone}
+            whatsapp={whatsapp}
+            onInformed={(updated) => setBookedAppointment((prev) => ({ ...prev, ...updated, pix: prev.pix }))}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // ─── Pagamento informado (cliente tocou em "Já paguei") ───────────────────
+  if (success && bookedAppointment?.pix && bookedAppointment.paymentStatus === 'informed') {
+    const waUrl = whatsapp ? whatsappUrl(whatsapp, receiptMsg(bookedAppointment, bookedAppointment.pix)) : null;
+    return (
+      <div className="min-h-[80vh] flex items-center justify-center px-6">
+        <div className="w-full max-w-md">
+          <div className="w-12 h-12 rounded-full bg-green-600/15 border border-green-600/30 flex items-center justify-center mb-4">
+            <svg className="w-6 h-6 text-green-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+            </svg>
+          </div>
+          <h2 className="text-3xl font-bold text-white mb-1">Pagamento informado.</h2>
+          <p className="text-[#555] text-sm mb-8">Agora é só mandar o comprovante para o Ryann no WhatsApp. Seu horário está guardado.</p>
+          <div className="card p-6 space-y-4 mb-6">
+            <SummaryRow label="Data"    value={new Date(bookedAppointment.date + 'T12:00:00').toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: 'long' })} />
+            <SummaryRow label="Horário" value={bookedAppointment.time} accent />
+            <SummaryRow label="Código"  value={bookedAppointment.pix.txid} />
+            <div className="border-t border-[#1E1E1E] pt-4">
+              <SummaryRow label="Pago" value={fmtCurrency(bookedAppointment.pix.amount)} accent large />
+            </div>
+          </div>
+          {waUrl ? (
+            <a href={waUrl} target="_blank" rel="noreferrer"
+              className="flex items-center justify-center gap-2 w-full py-3 mb-3 rounded-xl bg-green-600 hover:bg-green-500 text-white font-semibold text-sm transition-colors">
+              Enviar comprovante no WhatsApp
+            </a>
+          ) : (
+            <p className="text-[#555] text-xs text-center mb-3">Mande o comprovante para o Ryann.</p>
+          )}
+          <button onClick={reset} className="w-full py-3 rounded-xl text-sm text-[#888] bg-[#111] border border-[#1E1E1E] hover:text-white transition-all">
+            Fazer outro agendamento
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // ─── Tela de sucesso ───────────────────────────────────────────────────────
   if (success) {
@@ -452,6 +572,14 @@ export default function Booking() {
               </div>
             </div>
 
+            {pixActive && (
+              <div className="bg-blue-950/30 border border-blue-900/40 rounded-xl px-4 py-3 mb-4 space-y-2">
+                <p className="text-blue-300 text-sm font-semibold">Pagamento via Pix para confirmar</p>
+                <p className="text-[#888] text-xs">No próximo passo aparece o QR Code e o Pix copia e cola de {fmtCurrency(totalPrice)}. Pague e envie o comprovante para o Ryann no WhatsApp.</p>
+                {pixPolicy && <p className="text-[#666] text-xs whitespace-pre-line border-t border-blue-900/30 pt-2">{pixPolicy}</p>}
+              </div>
+            )}
+
             {error && (
               <div className="bg-red-900/20 border border-red-900/40 rounded-xl px-4 py-3 mb-4">
                 <p className="text-red-400 text-sm">{error}</p>
@@ -464,7 +592,7 @@ export default function Booking() {
               </button>
               <button onClick={handleSubmit} disabled={loading}
                 className="flex-1 btn-primary py-3 text-sm disabled:opacity-30 disabled:cursor-not-allowed">
-                {loading ? 'Confirmando...' : 'Confirmar agendamento'}
+                {loading ? (pixActive ? 'Gerando Pix...' : 'Confirmando...') : (pixActive ? 'Ir para o pagamento' : 'Confirmar agendamento')}
               </button>
             </div>
           </div>

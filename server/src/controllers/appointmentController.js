@@ -1,7 +1,8 @@
 const prisma = require('../db');
 const { audit } = require('../utils/audit');
 const { lunchBreak } = require('../utils/businessRules');
-const { getAgendaState, brToday } = require('../utils/settings');
+const { getAgendaState, brToday, getPixConfig } = require('../utils/settings');
+const { buildPixPayload, txidFor } = require('../utils/pix');
 const { recurringOccupied } = require('../utils/recurring');
 const { normalizePhone, isValidBRPhone } = require('../utils/phone');
 
@@ -19,6 +20,25 @@ const APPOINTMENT_INCLUDE = {
 // cliente vira dois. Sem telefone (cliente fixo sem número), cai no nome.
 function clientKey(appt) {
   return normalizePhone(appt.clientPhone) || `nome:${appt.clientName.trim().toLowerCase()}`;
+}
+
+// Dados do Pix para um agendamento aguardando pagamento (null se não houver o que cobrar).
+// O código é montado na hora com a chave atual do Ryann, o valor guardado e o txid do agendamento.
+function pixFor(appt, cfg) {
+  if (!cfg?.active || appt.paymentStatus !== 'pending' || !(appt.paymentAmount > 0)) return null;
+  try {
+    const txid = appt.pixTxid || txidFor(appt.id);
+    return {
+      txid,
+      amount: appt.paymentAmount,
+      payload: buildPixPayload({ key: cfg.key, name: cfg.receiverName, city: cfg.city, amount: appt.paymentAmount, txid }),
+      receiverName: cfg.receiverName,
+      policy: cfg.policy,
+    };
+  } catch (e) {
+    console.error('[pixFor]', e.message);
+    return null;
+  }
 }
 
 exports.createAppointment = async (req, res) => {
@@ -57,6 +77,10 @@ exports.createAppointment = async (req, res) => {
   if (date > agenda.ceiling) {
     return res.status(409).json({ error: `A agenda está aberta só até ${agenda.ceiling.split('-').reverse().join('/')}` });
   }
+
+  // Pix obrigatório (quando o Ryann ligou): o agendamento nasce aguardando pagamento e
+  // segura o horário sem prazo — só o Ryann cancela. Desligado, nada muda.
+  const pixCfg = await getPixConfig();
 
   try {
     const result = await prisma.$transaction(async (tx) => {
@@ -121,7 +145,8 @@ exports.createAppointment = async (req, res) => {
         }
       }
 
-      return tx.appointment.create({
+      const charge = pixCfg.active && totalPrice > 0;
+      const created = await tx.appointment.create({
         data: {
           clientName,
           clientPhone: phoneDigits,
@@ -130,15 +155,24 @@ exports.createAppointment = async (req, res) => {
           notes: notes || '',
           price: totalPrice,
           totalDuration,
+          ...(charge ? { paymentStatus: 'pending', paymentAmount: totalPrice } : {}),
           services: {
             create: serviceIds.map((id) => ({ serviceId: Number(id) })),
           },
         },
         include: APPOINTMENT_INCLUDE,
       });
+      if (!charge) return created;
+      // txid depende do id, que só existe depois de criar
+      return tx.appointment.update({
+        where: { id: created.id },
+        data: { pixTxid: txidFor(created.id) },
+        include: APPOINTMENT_INCLUDE,
+      });
     });
 
-    res.status(201).json(result);
+    const pix = pixFor(result, pixCfg);
+    res.status(201).json(pix ? { ...result, pix } : result);
   } catch (e) {
     if (e.status) return res.status(e.status).json({ error: e.error });
     console.error('[createAppointment]', e);
@@ -220,7 +254,15 @@ exports.lookupByPhone = async (req, res) => {
       include: APPOINTMENT_INCLUDE,
       orderBy: [{ date: 'asc' }, { time: 'asc' }],
     });
-    res.json(appointments.filter((a) => normalizePhone(a.clientPhone) === target));
+    const pixCfg = await getPixConfig();
+    res.json(
+      appointments
+        .filter((a) => normalizePhone(a.clientPhone) === target)
+        .map((a) => {
+          const pix = pixFor(a, pixCfg);
+          return pix ? { ...a, pix } : a;
+        })
+    );
   } catch (e) {
     console.error('[lookupByPhone]', e);
     res.status(500).json({ error: 'Erro ao buscar agendamentos' });
@@ -458,6 +500,9 @@ exports.updateAppointment = async (req, res) => {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      const current = await tx.appointment.findUnique({ where: { id }, select: { paymentStatus: true } });
+      if (!current) throw { status: 404, error: 'Agendamento não encontrado' };
+
       const services = await tx.service.findMany({
         where: { id: { in: serviceIds.map(Number) }, active: true },
       });
@@ -516,6 +561,8 @@ exports.updateAppointment = async (req, res) => {
           notes: notes || '',
           price: totalPrice,
           totalDuration,
+          // Ainda não pago: o Pix passa a cobrar o valor novo. Já informado: mantém o que foi pago.
+          ...(current.paymentStatus === 'pending' ? { paymentAmount: totalPrice } : {}),
           services: { create: serviceIds.map((sid) => ({ serviceId: Number(sid) })) },
         },
         include: APPOINTMENT_INCLUDE,
@@ -528,6 +575,40 @@ exports.updateAppointment = async (req, res) => {
     if (e.status) return res.status(e.status).json({ error: e.error });
     console.error('[updateAppointment]', e);
     res.status(500).json({ error: 'Erro ao atualizar agendamento' });
+  }
+};
+
+// Rota pública — cliente avisa "já paguei" (sem token). Mesma prova de posse do cancelamento:
+// id + telefone do agendamento. Só marca como informado; a conferência é do Ryann, pelo
+// comprovante no WhatsApp. Repetir não dá erro (o cliente pode tocar de novo para reabrir o WhatsApp).
+exports.informPaymentPublic = async (req, res) => {
+  const id = parseInt(req.params.id);
+  if (Number.isNaN(id)) return res.status(400).json({ error: 'Identificador inválido' });
+
+  const { phone } = req.body || {};
+  if (!phone || typeof phone !== 'string') {
+    return res.status(400).json({ error: 'Telefone é obrigatório' });
+  }
+
+  try {
+    const appt = await prisma.appointment.findUnique({ where: { id }, include: APPOINTMENT_INCLUDE });
+    if (!appt || normalizePhone(appt.clientPhone) !== normalizePhone(phone)) {
+      return res.status(404).json({ error: 'Agendamento não encontrado' });
+    }
+    if (appt.paymentStatus === 'informed') return res.json(appt);
+    if (appt.paymentStatus !== 'pending' || appt.status !== 'confirmed') {
+      return res.status(400).json({ error: 'Este agendamento não está aguardando pagamento' });
+    }
+    const updated = await prisma.appointment.update({
+      where: { id },
+      data: { paymentStatus: 'informed', paymentInformedAt: new Date() },
+      include: APPOINTMENT_INCLUDE,
+    });
+    audit(req, 'appointment.paymentInformed', { id });
+    res.json(updated);
+  } catch (e) {
+    console.error('[informPaymentPublic]', e);
+    res.status(500).json({ error: 'Erro ao registrar pagamento' });
   }
 };
 

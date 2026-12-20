@@ -1,6 +1,7 @@
 const prisma = require('../db');
 const { audit } = require('../utils/audit');
-const { getBookingWindowDays, getWhatsapp, getAgendaState } = require('../utils/settings');
+const { getBookingWindowDays, getWhatsapp, getAgendaState, getPixConfig } = require('../utils/settings');
+const { KEY_TYPES, normalizePixKey, parsePixCode } = require('../utils/pix');
 
 async function setKey(key, value) {
   await prisma.setting.upsert({ where: { key }, update: { value }, create: { key, value } });
@@ -13,7 +14,11 @@ async function setKey(key, value) {
 //  - agendaSaturday → sábado da semana atual (teto máximo do seletor de data)
 async function buildSettingsPayload() {
   const agenda = await getAgendaState();
+  const pix = await getPixConfig();
   return {
+    // Público só sabe se o Pix está ativo e a política; a chave vai só dentro do código do agendamento
+    pixActive: pix.active,
+    pixPolicy: pix.active ? pix.policy : '',
     bookingWindowDays: await getBookingWindowDays(),
     whatsapp: await getWhatsapp(),
     agendaOpen: agenda.flag,
@@ -70,6 +75,80 @@ exports.updateSettings = async (req, res) => {
   } catch (e) {
     console.error('[updateSettings]', e);
     res.status(500).json({ error: 'Erro ao salvar configurações' });
+  }
+};
+
+// ─── Pix (só admin) ─────────────────────────────────────────────────────────
+exports.getPixSettings = async (req, res) => {
+  try {
+    res.json(await getPixConfig());
+  } catch (e) {
+    console.error('[getPixSettings]', e);
+    res.status(500).json({ error: 'Erro ao buscar configurações do Pix' });
+  }
+};
+
+exports.updatePixSettings = async (req, res) => {
+  let { enabled, keyType, key, receiverName, city, policy } = req.body || {};
+  const { pixCode } = req.body || {};
+  try {
+    const current = await getPixConfig();
+
+    // Atalho: o Ryann cola o "Pix copia e cola" do próprio banco e a gente tira dele
+    // chave, tipo, nome e cidade (o que ele digitar por cima continua valendo).
+    if (pixCode) {
+      let parsed;
+      try { parsed = parsePixCode(pixCode); }
+      catch (err) { return res.status(400).json({ error: err.message }); }
+      keyType = parsed.keyType;
+      key = parsed.key;
+      if (!receiverName) receiverName = parsed.receiverName;
+      if (!city) city = parsed.city;
+    }
+    const next = {
+      keyType: keyType !== undefined ? String(keyType) : current.keyType,
+      key: current.key,
+      receiverName: receiverName !== undefined ? String(receiverName).trim().slice(0, 60) : current.receiverName,
+      city: city !== undefined ? String(city).trim().slice(0, 40) : current.city,
+      policy: policy !== undefined ? String(policy).trim().slice(0, 500) : current.policy,
+      enabled: enabled !== undefined ? !!enabled : current.enabled,
+    };
+
+    if (key !== undefined) {
+      if (!String(key).trim()) {
+        next.key = '';
+      } else {
+        if (!KEY_TYPES.includes(next.keyType)) return res.status(400).json({ error: 'Escolha o tipo da chave Pix' });
+        try { next.key = normalizePixKey(next.keyType, key); }
+        catch (err) { return res.status(400).json({ error: err.message }); }
+      }
+    }
+
+    // Só liga com tudo preenchido: chave sem nome/cidade gera QR que alguns bancos recusam
+    if (next.enabled && (!next.key || !next.receiverName || !next.city)) {
+      return res.status(400).json({ error: 'Para ligar o Pix, preencha chave, nome do recebedor e cidade' });
+    }
+
+    await setKey('pixEnabled', next.enabled ? 'true' : 'false');
+    await setKey('pixKeyType', next.keyType || '');
+    await setKey('pixKey', next.key);
+    await setKey('pixReceiverName', next.receiverName);
+    await setKey('pixCity', next.city);
+    await setKey('pixPolicy', next.policy);
+
+    // Sem o valor da chave no log: só o que mudou
+    audit(req, 'pix.update', {
+      enabled: next.enabled,
+      keyType: next.keyType,
+      keyChanged: next.key !== current.key,
+      receiverChanged: next.receiverName !== current.receiverName,
+      cityChanged: next.city !== current.city,
+      policyChanged: next.policy !== current.policy,
+    });
+    res.json(await getPixConfig());
+  } catch (e) {
+    console.error('[updatePixSettings]', e);
+    res.status(500).json({ error: 'Erro ao salvar configurações do Pix' });
   }
 };
 
