@@ -281,16 +281,23 @@ exports.createRecurringException = async (req, res) => {
     const block = await prisma.recurringBlock.findUnique({ where: { id: recurringBlockId } });
     if (!block) return res.status(404).json({ error: 'Cliente fixo não encontrado' });
 
-    // Uma exceção por (fixo, data original): substitui a anterior se existir
-    await prisma.recurringException.deleteMany({ where: { recurringBlockId, originalDate } });
-    const exception = await prisma.recurringException.create({
-      data: {
-        recurringBlockId,
-        originalDate,
-        type,
-        newDate: type === 'move' ? newDate : null,
-        newTime: type === 'move' ? newTime : null,
-      },
+    // Uma exceção por fixo por semana: substitui a anterior da mesma semana (mesmo sábado de
+    // referência), mesmo que tenha sido criada a partir de outra data. Sem isso, remarcar de
+    // novo deixava a exceção antiga ocupando o horário antigo.
+    const week = saturdayOnOrAfter(originalDate);
+    const exception = await prisma.$transaction(async (tx) => {
+      const previous = await tx.recurringException.findMany({ where: { recurringBlockId } });
+      const sameWeek = previous.filter((e) => saturdayOnOrAfter(e.originalDate) === week).map((e) => e.id);
+      if (sameWeek.length) await tx.recurringException.deleteMany({ where: { id: { in: sameWeek } } });
+      return tx.recurringException.create({
+        data: {
+          recurringBlockId,
+          originalDate,
+          type,
+          newDate: type === 'move' ? newDate : null,
+          newTime: type === 'move' ? newTime : null,
+        },
+      });
     });
     audit(req, 'recurringException.create', { id: exception.id, recurringBlockId, type });
     res.status(201).json(exception);
